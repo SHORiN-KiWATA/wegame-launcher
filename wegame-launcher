@@ -948,18 +948,52 @@ def pasta_version_options(pasta):
     only, but pasta hands what reaches the host's loopback to the namespace's
     own address, and IPv6 ones to its ::1: forward IPv4 only, so the
     browser's localhost falls back from ::1 to 127.0.0.1, and keep loopback
-    as loopback in the namespace."""
+    as loopback in the namespace.
+    pasta before 2026_11_15 leaves the ephemeral port range (32768-60999 as
+    a rule) out of "auto", and some programs listen for the browser in it
+    (HoYoPlay on whatever port the kernel hands out): a range with "auto"
+    forwards each of its ports that is bound in the namespace. Such a range
+    isn't weak, though: once one port can't be bound on the host because
+    something there has it, pasta gives up on all the ports after it. The
+    host's own listeners sit in its ephemeral range, so the helper in the
+    namespace moves the namespace's ephemeral range above the host's (see
+    move_ephemeral_ports), where the kernel's picks don't run into them.
+    Newer pasta forwards the ephemeral ports with "auto" itself, skipping any
+    it can't bind.
+    Returns the options and the host's ephemeral range for the helper, or
+    None when the namespace's range is to stay."""
     try:
         result = subprocess.run([pasta, "--help"], capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.SubprocessError):
-        return []
+        return [], None
     help_text = result.stdout + result.stderr
     options = []
+    host_ports = None
     if "--no-pidns" in help_text:
         options.append("--no-pidns")
     if "--host-lo-to-ns-lo" in help_text:
-        options += ["-t", "0.0.0.0/auto", "--host-lo-to-ns-lo"]
-    return options
+        ports = "auto"
+        if ",auto" in help_text and not pasta_has_ephemeral_auto(pasta):
+            ports = "1-65535,auto"
+            try:
+                with open("/proc/sys/net/ipv4/ip_local_port_range") as file:
+                    host_ports = "-".join(file.read().split())
+            except OSError:
+                pass
+        options += ["-t", f"0.0.0.0/{ports}", "--host-lo-to-ns-lo"]
+    return options, host_ports
+
+
+def pasta_has_ephemeral_auto(pasta):
+    """Whether pasta's "auto" forwards the ephemeral ports too: it has since
+    2026_11_15 (passt 8a72b30); a version that doesn't read as a date is taken
+    for an older one."""
+    try:
+        result = subprocess.run([pasta, "--version"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    match = re.search(r"(\d{4})_(\d{2})_(\d{2})", result.stdout.split("\n", 1)[0])
+    return bool(match) and int("".join(match.groups())) >= 20261115
 
 
 def network_namespace_command():
@@ -973,8 +1007,11 @@ def network_namespace_command():
     if not (pasta := pasta_path()):
         raise LauncherError(tr("已开启独立网络命名空间，但没有安装 passt（pasta）",
                                "The separate network namespace is enabled but passt (pasta) is not installed"))
-    return [pasta, "--config-net", "--ns-mac-addr", namespace_mac_address(), "-f", *pasta_version_options(pasta), "--",
-            sys.executable, os.path.realpath(__file__), BUS_BRIDGE_ARG, "--"]
+    options, host_ports = pasta_version_options(pasta)
+    helper = [sys.executable, os.path.realpath(__file__), BUS_BRIDGE_ARG]
+    if host_ports:
+        helper.append(f"{HOST_PORTS_ARG}={host_ports}")
+    return [pasta, "--config-net", "--ns-mac-addr", namespace_mac_address(), "-f", *options, "--", *helper, "--"]
 
 
 def namespace_mac_address():
@@ -1002,6 +1039,27 @@ def namespace_mac_address():
     octets = bytearray(hashlib.sha256(b"wegame-launcher netns " + seed).digest()[:6])
     octets[0] = (octets[0] & 0xfc) | 0x02
     return ":".join(f"{b:02x}" for b in octets)
+
+
+def move_ephemeral_ports(host_ports):
+    """Have the kernel hand out the namespace's ephemeral ports above the
+    host's ephemeral range ("32768-60999"). An older pasta forwards the
+    namespace's listening ports in that range only through a plain port
+    range, which stops at the first port the host already has; the host's own
+    listeners sit in its ephemeral range, so a port picked by the kernel here
+    may well be one of them. The setting is the namespace's own, the host
+    keeps its range."""
+    try:
+        low = int(host_ports.split("-")[1]) + 1
+    except (IndexError, ValueError):
+        return
+    if 65535 - low < 4000:
+        return
+    try:
+        with open("/proc/sys/net/ipv4/ip_local_port_range", "w") as file:
+            file.write(f"{low} 65535\n")
+    except OSError as error:
+        print("wegame-launcher: ephemeral ports:", error, file=sys.stderr)
 
 
 def pin_name_server_routes():
@@ -1056,6 +1114,7 @@ def pin_name_server_routes():
 # then just copies bytes. File descriptor passing is refused, so the clients
 # fall back to plain messages.
 BUS_BRIDGE_ARG = "--bus-bridge"
+HOST_PORTS_ARG = "--host-ports"
 
 
 def bus_address_path(address):
@@ -2459,6 +2518,8 @@ def main():
         sys.exit(0)
     if sys.argv[1:2] == [BUS_BRIDGE_ARG]:  # inside the session's network namespace
         command = sys.argv[2:]
+        if command[:1] and command[0].startswith(HOST_PORTS_ARG + "="):
+            move_ephemeral_ports(command.pop(0).partition("=")[2])
         if command[:1] == ["--"]:
             command = command[1:]
         pin_name_server_routes()
