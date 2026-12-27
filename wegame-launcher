@@ -1428,13 +1428,15 @@ def launch(args=()):
     # the real root unmapped, so /tmp/.X11-unix looks owned by nobody and
     # gamescope refuses to start its Xwayland. The session still reaches that
     # Xwayland through the socket file; the abstract one is per namespace.
-    command = [*gamescope_command(), *network_namespace_command(),
+    gamescope = gamescope_command()
+    command = [*gamescope, *network_namespace_command(),
                *proton_command("waitforexitandrun", str(CLIENT), *args)]
     log.write(f"\n--- {datetime.now():%F %T} launch: {shlex.join(command)}\n")
     log.flush()
     env = proton_env()
     proton_log_settings(env, fresh_session=not running)
-    if load_config().get("mangohud"):
+    config = load_config()
+    if config.get("mangohud"):
         if not shutil.which("mangohud"):
             raise LauncherError(tr("已开启 MangoHud，但没有安装 mangohud", "MangoHud is enabled but not installed"))
         env["MANGOHUD"] = "1"  # DXVK's Vulkan picks up the MangoHud layer
@@ -1442,10 +1444,12 @@ def launch(args=()):
     # chosen for the whole session (WeGame and the games), and gamescope
     # only offers X11. Games see other display devices under it, which to
     # anti-cheat may look like a changed machine when switching back and forth.
-    if load_config().get("wayland") and not gamescope_settings()["enabled"]:
+    if config.get("wayland") and not gamescope:
         if not env.get("WAYLAND_DISPLAY"):
             raise LauncherError(tr("已开启 Wayland，但当前不是 Wayland 会话", "Wayland is enabled but this is not a Wayland session"))
         env["PROTON_ENABLE_WAYLAND"] = "1"
+        if config.get("wayland_ime"):
+            env["WAYLANDDRV_IME"] = "1"
     with log:
         return subprocess.Popen(command, env=env, cwd=INSTALL_DIR, stdout=log, stderr=log,
                                 stdin=subprocess.DEVNULL, start_new_session=True)
@@ -1893,6 +1897,13 @@ def run_gui():
                                             tr("用 Wine 的 Wayland 驱动（实验性）；开关前后游戏看到的显示设备不同",
                                                "Use Wine's Wayland driver (experimental); games see other display devices"),
                                             self.wayland_switch)
+            self.wayland_ime_switch = Gtk.Switch()
+            self.wayland_ime_switch.connect("notify::active", lambda s, _: save_config(wayland_ime=s.get_active()))
+            self.wayland_ime_row = settings_row(
+                tr("启用 Wayland 输入法", "Enable Wayland input method"),
+                tr("仅在使用 Wayland 驱动且未开启 Gamescope 时生效，部分游戏可能不兼容",
+                   "Requires the Wayland driver without Gamescope. Some games may be incompatible."),
+                self.wayland_ime_switch)
             self.netns_row = settings_row(
                 tr("独立网络命名空间", "Separate network namespace"),
                 tr("让加速器、VPN 能建虚拟网卡（需要 passt）",
@@ -1901,6 +1912,7 @@ def run_gui():
             content.append(card("Proton", [
                 settings_row(tr("运行器", "Runner"), None, self.runner_dropdown),
                 self.wayland_row,
+                self.wayland_ime_row,
                 settings_row(tr("Steam 运行时", "Steam Linux Runtime"),
                              tr("在 Proton 要求的容器里运行；关掉后视频、音频解码等会缺库", "Run in the container Proton is built for; without it e.g. media decoding lacks libraries"),
                              self.runtime_switch),
@@ -1914,6 +1926,8 @@ def run_gui():
             self.mangohud_switch.connect("notify::active", lambda s, _: save_config(mangohud=s.get_active()))
             self.gs_switch = Gtk.Switch()
             self.gs_switch.connect("notify::active", self.on_gamescope_toggled)
+            self.wayland_switch.connect("notify::active", self.update_wayland_ime)
+            self.gs_switch.connect("notify::active", self.update_wayland_ime)
             self.gs_fullscreen = Gtk.Switch()
             self.gs_fullscreen.connect("notify::active", lambda s, _: set_gamescope(fullscreen=s.get_active()))
             self.gs_fsr = Gtk.Switch()
@@ -1972,6 +1986,7 @@ def run_gui():
             self.mangohud_row.set_tooltip_text(None if has_mangohud else tr("没有安装 mangohud", "mangohud is not installed"))
             on_wayland = bool(os.environ.get("WAYLAND_DISPLAY"))
             self.wayland_switch.set_active(bool(config.get("wayland")) and on_wayland)
+            self.wayland_ime_switch.set_active(bool(config.get("wayland_ime")))
             self.wayland_row.set_sensitive(on_wayland)
             self.wayland_row.set_tooltip_text(None if on_wayland else tr("当前不是 Wayland 会话", "This is not a Wayland session"))
 
@@ -1980,6 +1995,7 @@ def run_gui():
             self.gs_row.set_sensitive(has_gamescope)
             self.gs_row.set_tooltip_text(None if has_gamescope else tr("没有安装 gamescope", "gamescope is not installed"))
             self.gs_switch.set_active(gs["enabled"] and has_gamescope)
+            self.update_wayland_ime()
             self.gs_fullscreen.set_active(gs["fullscreen"])
             self.gs_fsr.set_active(gs["fsr"])
             self.gs_res.set_text(gs["resolution"])
@@ -2045,6 +2061,9 @@ def run_gui():
                 return
             proton = self.runners[dropdown.get_selected()]
             save_config(runner=str(proton.resolve()) if proton else None)
+
+        def update_wayland_ime(self, *_):
+            self.wayland_ime_row.set_sensitive(self.wayland_switch.get_active() and not self.gs_switch.get_active())
 
         def on_gamescope_toggled(self, switch, _):
             for row in self.gs_rows:
@@ -2555,6 +2574,9 @@ def main():
                                             "No effect while Gamescope is on. Games see other display devices than under X11; "
                                             "with anti-cheat, switching back and forth may look like a changed machine."))
     wayland.add_argument("state", nargs="?", choices=["on", "off"])
+    wayland_ime = sub.add_parser("wayland-ime", help=tr("Wayland 输入法（需开启 Wayland，默认关闭）",
+                                                       "Wayland input method (requires Wayland; off by default)"))
+    wayland_ime.add_argument("state", nargs="?", choices=["on", "off"])
     wow64 = sub.add_parser("wow64", help=tr("WoW64 模式（默认开启，无需 32 位库）", "WoW64 mode (on by default; no 32-bit libraries needed)"))
     wow64.add_argument("state", nargs="?", choices=["on", "off"])
     netns = sub.add_parser("netns", help=tr("独立网络命名空间（默认关闭，需要 passt）",
@@ -2631,6 +2653,10 @@ def main():
             if options.state:
                 save_config(wayland=options.state == "on")
             print("wayland", "on" if load_config().get("wayland") else "off")
+        elif options.command == "wayland-ime":
+            if options.state:
+                save_config(wayland_ime=options.state == "on")
+            print("wayland-ime", "on" if load_config().get("wayland_ime") else "off")
         elif options.command == "wow64":
             if options.state:
                 save_config(wow64=options.state == "on")
